@@ -24,6 +24,26 @@ The trace harness records, per bank version, a snapshot (`bank_BB_HASH.bin`) and
 CPU registers, RAM, CD RAM, Super CD RAM, VRAM, VDC registers and palette are compared.
 2026-11-13: 3 random-play seeds x 40,000 frames, 271,692 checks, 0 failures, 99.9% of instructions native.
 
+### Lockstep check (every native call)
+`PCE_NATIVE=1 PCE_LOCKSTEP=1 pcerun ...` runs a second, interpreter-only machine beside the native one. Each line,
+the native machine logs what it did (a native call of k instructions, or one interpreted step); the shadow machine
+then replays the same line, stepping each native call instruction by instruction with interrupts held off (the
+native code takes none inside a call), and compares registers after every call, RAM after every line, and CD RAM,
+Super CD RAM, VRAM, VDC registers, palette and CPU state after every frame. No snapshots, so it runs at several
+hundred frames per second. The shadow writes, per bank version, `tcov` (instructions checked as native, keyed by
+the translation that ran), `icov` (interpreted), `fcov` (call, jump-table and interrupt targets) under
+`OUT/shadow/ovl/`.
+
+`tools/func_report.py DATA.iso SYSCARD.pce RUN...` splits every translation into functions (static JSR/BSR targets
+in the bank's window plus targets seen at run time; code reachable from no entry forms its own piece) and gives
+each one a status: FULL (every instruction checked as native), PARTIAL (ran and checked, some paths not reached),
+NOT-RUN (translated from earlier recordings, not reached by these runs), STATIC-ONLY (discovered code never seen
+running), INTERPRETED, or HLE (System Card calls the player replaces with C). It also lists instructions that ran
+outside any translation. `tools/recipe_add.py` adds such instructions to their recipe entries.
+
+Overlapping instruction streams (a jump into the middle of another instruction) are translated as separate
+labels; straight-line code only falls through when the next label in the output is the next instruction.
+
 ## Full native coverage (0.6.x)
 - **System Card**: its banks are translated from the user's own dump (recipe `R` lines). Entry points the HLE
   handles (`g_bios_icept`) exit native code so the HLE still runs them.

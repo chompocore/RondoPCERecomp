@@ -65,8 +65,9 @@ typedef struct pce {
     /* overlay-aware coverage: banks are re-identified after bulk loads */
     uint32_t bank_hash[256];
     uint8_t  bank_dirty[256];
-    struct ovl { uint32_t hash; uint8_t bank; uint8_t bits[1024]; } *ovl;
+    struct ovl { uint32_t hash; uint8_t bank; uint8_t bits[1024]; uint8_t vbits[1024]; uint8_t ibits[1024]; uint8_t fbits[1024]; } *ovl;
     int novl, ovl_cap;
+    int is_shadow; void *lock_ctx;   /* lockstep testing */
     int cur_ovl[256];
     const char *outdir;
     long smc_writes;
@@ -88,6 +89,11 @@ int pce_load_toc(pce_t *m, const char *dir);
 
 int  pce_init(pce_t *m, const char *disc_iso, const char *bios_rom);
 void pce_run_frame(pce_t *m);
+void pce_run_frame_lockstep(pce_t *a, pce_t *b);
+void *pce_ctx_new(void);
+void pce_ctx_save(void *p);
+void pce_ctx_load(const void *p);
+extern long g_lock_fails, g_lock_checks;
 uint8_t pce_read(void *ctx, uint32_t a);
 void pce_write(void *ctx, uint32_t a, uint8_t v);
 void vdc_write(pce_t *m, int port, uint8_t v);

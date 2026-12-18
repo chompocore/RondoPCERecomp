@@ -110,3 +110,16 @@ transitions disable the BG, so the old renderer flashed red. Lines outside the a
   Maria $2687+$26E3 (handler $76D9), third $2577+$25D3 (handler $76D9, Maria's). Ending scripts on disc start
   with `00 00 00 00 01 00 00 00 08 00 00 nn`: $25D3 (nn = $0D, track 19), $25F3 (21), $267C (20), $2704 (21).
   So the third ending is a Maria-side variant. Not triggered by: 100% save as Maria, save +$24, maiden bytes.
+
+## Function-by-function check 2026-12-17 (0.6.8)
+- Lockstep shadow machine (`PCE_LOCKSTEP=1`) replayed every native call of 57 runs (boot, prologue, chained play
+  150k frames, all 16 stage saves as Richter / as Maria / with one-hit bosses, deaths, Dracula + endings as both
+  characters, 100% save): 715.6M native calls, ~61 billion instructions, 0 differences, 0 interpreted.
+- `tools/func_report.py`: 3,670 distinct functions; 1,942 fully checked, 662 partly (some paths not reached),
+  939 translated from earlier recordings but not reached by this suite, 101 static-only, 26 System Card calls
+  handled by the HLE, 0 interpreted.
+- Found by the check: 18 instructions in three bank versions ran outside their translation (6B_36935E52 $186D,
+  70_0D86D052 $06B0, 70_FEFC1107 $008C); added with `tools/recipe_add.py`. The last one is an overlapping
+  instruction stream, which exposed a recompiler fall-through bug at 71 overlap spots (fixed).
+- The old snapshot difftest re-raised interrupts the native code had acknowledged during its replay (fixed with a
+  CPU flag that holds interrupts off instead).

@@ -120,6 +120,7 @@ static uint8_t tobcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 /* CD audio position kept between cd_search and cd_play (System Card: a search leaves the head there, paused
    unless the play flag was set; cd_play with start type $C0 plays from that position) */
 static long cd_cur = -1;
+static int last_mode = 2;
 
 static long cd_pos_arg(pce_t *m, uint8_t type, uint8_t a, uint8_t b, uint8_t c3, int end) {
     switch (type & 0xC0) {
@@ -137,7 +138,6 @@ static void cd_play(pce_t *m, cpu6280 *c) {
     if ((st & 0xC0) != 0xC0 && (st & 1)) { m->audio.cd_on = 0; c->a = 0; return; }   /* search only */
     long e = cd_pos_arg(m, et, ZP(m, CL), ZP(m, CH), ZP(m, DL), 1);
     int mode = et & 0x07;
-    static int last_mode = 2;
     if (mode == 4) mode = last_mode; else last_mode = mode;
     int track = 0;
     for (int i = 0; i < m->ntoc; i++) if (s >= m->toc[i].start && s < m->toc[i].start + m->toc[i].frames) track = m->toc[i].track;
@@ -441,3 +441,9 @@ static int bios_hle_exec(pce_t *m, cpu6280 *c, uint8_t id) {
     m->bulk_load = 0;
     return 0;
 }
+
+/* lockstep testing: the HLE's file-scope state, saved/loaded when switching between two machines */
+typedef struct { hle_t h; long cd_cur; int last_mode; uint16_t hookret; } bios_ctx_t;
+size_t bios_ctx_size(void) { return sizeof(bios_ctx_t); }
+void bios_ctx_save(void *p) { bios_ctx_t *x = p; x->h = H; x->cd_cur = cd_cur; x->last_mode = last_mode; x->hookret = g_hookret; }
+void bios_ctx_load(const void *p) { const bios_ctx_t *x = p; H = x->h; cd_cur = x->cd_cur; last_mode = x->last_mode; g_hookret = x->hookret; }

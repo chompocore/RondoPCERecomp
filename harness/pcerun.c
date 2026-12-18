@@ -9,7 +9,7 @@
 #include <string.h>
 #include "pce.h"
 
-static pce_t M;
+static pce_t M, B;
 
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: pcerun DISC.iso OUTDIR FRAMES [-b bios] [-d a:b:s] [-i script] [-v]\n"); return 1; }
@@ -45,6 +45,21 @@ int main(int argc, char **argv) {
     extern uint32_t *g_iprof; extern long g_ireason[4];
     if (getenv("PCE_IPROF")) g_iprof = calloc(0x200000, 4);
     cpu_reset(&M.cpu);
+    int lock = getenv("PCE_LOCKSTEP") != NULL;
+    if (lock) {
+        /* second, interpreter-only machine that replays every native call (see pce_run_frame_lockstep) */
+        M.lock_ctx = pce_ctx_new();
+        pce_ctx_save(M.lock_ctx);
+        if (pce_init(&B, disc, bios)) return 1;
+        B.lock_ctx = pce_ctx_new();
+        static char bout[600]; snprintf(bout, sizeof bout, "%s/shadow", out);
+        { char cmd[700]; snprintf(cmd, sizeof cmd, "mkdir -p '%s/ovl'", bout); if (system(cmd)) {} }
+        B.outdir = bout; B.is_shadow = 1;
+        if (tracks) pce_load_toc(&B, tracks);
+        pce_load_volatile(&B, getenv("PCE_VOLATILE") ? getenv("PCE_VOLATILE") : "tools/volatile.txt");
+        cpu_reset(&B.cpu);
+        pce_ctx_save(B.lock_ctx); pce_ctx_load(M.lock_ctx);
+    }
     for (long f = 0; f < frames && !M.stop; f++) {
         if (script) {
             /* entries "frame:mask" in ascending order */
@@ -76,11 +91,12 @@ int main(int argc, char **argv) {
             const char *p = getenv("PCE_POKE");
             long a0, a1; unsigned ad, val; int n;
             while (sscanf(p, "%ld-%ld:%x=%x%n", &a0, &a1, &ad, &val, &n) == 4) {
-                if (f >= a0 && f <= a1 && ad >= 0x2000 && ad < 0x4000) M.ram[ad - 0x2000] = val;
+                if (f >= a0 && f <= a1 && ad >= 0x2000 && ad < 0x4000) { M.ram[ad - 0x2000] = val; if (lock) B.ram[ad - 0x2000] = val; }
                 p += n; if (*p == ',') p++; else break;
             }
         }
-        pce_run_frame(&M);
+        if (lock) { B.joy_buttons = M.joy_buttons; pce_run_frame_lockstep(&M, &B); if (B.stop) M.stop = 1; }
+        else pce_run_frame(&M);
         if (getenv("PCE_RAMLOG") && f % atol(getenv("PCE_RAMLOG")) == 0) {
             static FILE *rl; if (!rl) { snprintf(path, sizeof path, "%s/ramlog.bin", out); rl = fopen(path, "wb"); }
             fwrite(&f, sizeof f, 1, rl); fwrite(M.ram, 1, 0x2000, rl);
@@ -117,6 +133,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "interp reasons: no-native=%ld disabled=%ld no-progress=%ld trace=%ld\n", g_ireason[0], g_ireason[1], g_ireason[2], g_ireason[3]);
     }
     pce_save_coverage(&M);
+    if (lock) {
+        pce_save_coverage(&B);
+        fprintf(stderr, "lockstep: %ld native calls checked, %ld failures, shadow stopped=%d\n", g_lock_checks, g_lock_fails, B.stop);
+    }
     snprintf(path, sizeof path, "%s/cov.bin", out);
     FILE *fc = fopen(path, "wb"); fwrite(M.cov, 1, 0x200000 / 8, fc); fclose(fc);
     long n = 0; for (int i = 0; i < 0x200000 / 8; i++) n += __builtin_popcount(M.cov[i]);

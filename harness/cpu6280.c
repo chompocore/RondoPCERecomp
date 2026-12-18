@@ -95,7 +95,7 @@ int cpu_block(cpu6280 *c, uint8_t op, uint16_t s, uint16_t d, uint16_t n) {
 int cpu_step(cpu6280 *c) {
     /* interrupts */
     if (!(c->p & F_I)) {
-        uint8_t live = c->irq_pending & ~c->irq_mask;
+        uint8_t live = c->no_irq ? 0 : c->irq_pending & ~c->irq_mask;
         if (live) {
             uint16_t vec = (live & IRQ_TIMER) ? 0xFFFA : (live & IRQ_IRQ1) ? 0xFFF8 : 0xFFF6;
             cpu_interrupt(c, vec, 0);

@@ -243,8 +243,12 @@ def translate_overlay(bank, h, code, cov, dsc=None):
     body = []
     bails = 0
     prev_set = set()
-    for off in sorted(insn):
+    order = sorted(insn)
+    for idx, off in enumerate(order):
         b = insn[off]; nxt = off + len(b)
+        # falling through is only right when the next label in the output is the next instruction: overlapping
+        # instruction streams (a jump into the middle of another instruction) put a different label there
+        falls = idx + 1 < len(order) and order[idx + 1] == nxt and nxt < 0x2000
         # instruction directly after a SET?
         after_set = (off - 1) in insn and insn[off - 1][0] == 0xF4
         DYN.clear(); DYN.update(dyn[off])
@@ -270,12 +274,12 @@ def translate_overlay(bank, h, code, cov, dsc=None):
             body.append(f'  if (g_ovl_epoch != epoch) {{ c->pc = (uint16_t)(wb + 0x{nxt:04X}); return cyc; }}')
         if after_set and ex != 'SET': body.append('  T = 0;')
         if ex == 'SET':
-            if nxt in insn and nxt < 0x2000: continue
+            if falls: continue
             body.append(f'  c->p |= F_T; c->pc = (uint16_t)(wb + 0x{nxt:04X}); return cyc;')
         elif ex:
             body.append('  ' + ex)
         else:
-            if not (nxt in insn and nxt < 0x2000):
+            if not falls:
                 body.append(f'  c->pc = (uint16_t)(wb + 0x{nxt:04X}); goto top;')
     out = []
     out.append(f'int {fn}(cpu6280 *c, int budget) {{')

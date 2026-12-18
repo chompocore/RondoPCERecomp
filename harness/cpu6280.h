@@ -33,6 +33,7 @@ typedef struct cpu6280 {
     /* called for the reserved opcode $FB (HLE trap); return nonzero to stop */
     int     (*trap)(void *ctx, struct cpu6280 *c);
     void *ctx;
+    uint8_t no_irq;       /* testing: replaying a native call, which takes no interrupts inside */
 } cpu6280;
 
 void cpu_reset(cpu6280 *c);

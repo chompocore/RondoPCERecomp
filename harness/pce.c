@@ -1,3 +1,4 @@
+#include <stddef.h>
 /* PC Engine CD machine: memory map, VDC, VCE, timer, joypad, PSG capture. */
 #include <stdlib.h>
 #include <string.h>
@@ -234,7 +235,7 @@ static int ovl_lookup(pce_t *m, uint8_t bank) {
     for (int i = 0; i < m->novl; i++) if (m->ovl[i].hash == h && m->ovl[i].bank == bank) return i;
     if (m->novl == m->ovl_cap) { m->ovl_cap = m->ovl_cap ? m->ovl_cap * 2 : 64; m->ovl = realloc(m->ovl, m->ovl_cap * sizeof *m->ovl); }
     struct ovl *o = &m->ovl[m->novl];
-    o->hash = h; o->bank = bank; memset(o->bits, 0, sizeof o->bits);
+    o->hash = h; o->bank = bank; memset(o->bits, 0, sizeof o->bits); memset(o->vbits, 0, sizeof o->vbits); memset(o->ibits, 0, sizeof o->ibits); memset(o->fbits, 0, sizeof o->fbits);
     if (m->outdir) {
         char p[512]; snprintf(p, sizeof p, "%s/ovl/bank_%02X_%08X.bin", m->outdir, bank, h);
         FILE *f = fopen(p, "wb"); if (f) { fwrite(buf, 1, 0x2000, f); fclose(f); }
@@ -242,12 +243,32 @@ static int ovl_lookup(pce_t *m, uint8_t bank) {
     return m->novl++;
 }
 
+extern uint8_t (*g_tcov)[1024]; extern long g_tcov_other;
 void pce_save_coverage(pce_t *m) {
     if (!m->outdir) return;
     char p[512];
     for (int i = 0; i < m->novl; i++) {
         snprintf(p, sizeof p, "%s/ovl/cov_%02X_%08X.bin", m->outdir, m->ovl[i].bank, m->ovl[i].hash);
         FILE *f = fopen(p, "wb"); if (f) { fwrite(m->ovl[i].bits, 1, 1024, f); fclose(f); }
+        if (m->difftest_every || m->is_shadow) {
+            snprintf(p, sizeof p, "%s/ovl/vcov_%02X_%08X.bin", m->outdir, m->ovl[i].bank, m->ovl[i].hash);
+            f = fopen(p, "wb"); if (f) { fwrite(m->ovl[i].vbits, 1, 1024, f); fclose(f); }
+        }
+        if (m->is_shadow && i == 0 && g_tcov) {
+            for (int k = 0; k < g_native_count; k++) {
+                int any = 0; for (int j = 0; j < 1024; j++) any |= g_tcov[k][j];
+                if (!any) continue;
+                snprintf(p, sizeof p, "%s/ovl/tcov_%02X_%08X.bin", m->outdir, g_native_table[k].bank, g_native_table[k].hash);
+                f = fopen(p, "wb"); if (f) { fwrite(g_tcov[k], 1, 1024, f); fclose(f); }
+            }
+            fprintf(stderr, "lockstep: %ld replayed instructions outside the entry bank\n", g_tcov_other);
+        }
+        if (m->is_shadow) {
+            snprintf(p, sizeof p, "%s/ovl/icov_%02X_%08X.bin", m->outdir, m->ovl[i].bank, m->ovl[i].hash);
+            f = fopen(p, "wb"); if (f) { fwrite(m->ovl[i].ibits, 1, 1024, f); fclose(f); }
+            snprintf(p, sizeof p, "%s/ovl/fcov_%02X_%08X.bin", m->outdir, m->ovl[i].bank, m->ovl[i].hash);
+            f = fopen(p, "wb"); if (f) { fwrite(m->ovl[i].fbits, 1, 1024, f); fclose(f); }
+        }
     }
 }
 
@@ -267,6 +288,36 @@ static int native_match_code(pce_t *m, uint8_t bank) {
     return best;
 }
 
+/* ---- lockstep testing (pcerun PCE_LOCKSTEP=1) ---- */
+typedef struct { uint8_t native, a, x, y, s, p, bank0; uint8_t mpr[8]; uint16_t pc, pc0; uint32_t k; int fast, ni; } lev_t;
+uint8_t (*g_tcov)[1024]; long g_tcov_other;   /* per translation: instructions checked by lockstep replay */
+static lev_t *g_lev; static int g_lev_n, g_lev_cap, g_lev_i, g_lock_role;
+long g_lock_fails, g_lock_checks;
+static lev_t *lev_push(void) {
+    if (g_lev_n == g_lev_cap) { g_lev_cap = g_lev_cap ? g_lev_cap * 2 : 4096; g_lev = realloc(g_lev, g_lev_cap * sizeof *g_lev); }
+    memset(&g_lev[g_lev_n], 0, sizeof *g_lev);
+    return &g_lev[g_lev_n++];
+}
+static void lock_fail(pce_t *m, const char *what, const lev_t *e) {
+    g_lock_fails++;
+    if (g_lock_fails <= 20) {
+        if (e) fprintf(m->log, "LOCKSTEP %s: frame %ld line %d start %02X:%04X n=%u native pc=%04X A=%02X X=%02X Y=%02X P=%02X S=%02X | interp pc=%04X A=%02X X=%02X Y=%02X P=%02X S=%02X\n",
+                       what, m->frame, m->line, e->bank0, e->pc0, e->k, e->pc, e->a, e->x, e->y, e->p, e->s,
+                       m->cpu.pc, m->cpu.a, m->cpu.x, m->cpu.y, m->cpu.p, m->cpu.s);
+        else fprintf(m->log, "LOCKSTEP %s: frame %ld line %d\n", what, m->frame, m->line);
+    }
+}
+
+static void mark_entry(pce_t *m, cpu6280 *c, uint8_t op, uint8_t s0, uint16_t pc0) {
+    /* calls (JSR, BSR), indirect jumps (jump tables) and interrupt entries start functions */
+    int ent = op == 0x20 || op == 0x44 || op == 0x6C || op == 0x7C;
+    if (!ent && c->s == (uint8_t)(s0 - 3) && op != 0x08 && op != 0x48 && op != 0x5A && op != 0xDA && c->pc != (uint16_t)(pc0 + 1)) ent = 1;
+    if (!ent) return;
+    uint32_t ph = cpu_phys(c, c->pc); uint8_t b = ph >> 13; uint16_t o = ph & 0x1FFF;
+    if (m->bank_dirty[b] || m->cur_ovl[b] < 0) { m->cur_ovl[b] = ovl_lookup(m, b); m->bank_dirty[b] = 0; }
+    m->ovl[m->cur_ovl[b]].fbits[o >> 3] |= 1 << (o & 7);
+}
+
 static void run_cycles(pce_t *m, int budget) {
     int why = 0;
     cpu6280 *c = &m->cpu;
@@ -281,6 +332,33 @@ static void run_cycles(pce_t *m, int budget) {
         }
         if (m->real_bios && bios_real_intercept(m, c)) { budget -= 8; timer_tick(m, 8); continue; }
         why = m->trace_left ? 3 : 0;
+        if (g_lock_role == 2) {
+            /* shadow machine: follow the leader's event list; native calls are replayed on the interpreter */
+            if (g_lev_i >= g_lev_n) { lock_fail(m, "leader had fewer events", NULL); m->stop = 1; break; }
+            lev_t *e = &g_lev[g_lev_i++];
+            if (e->native) {
+                for (uint32_t i = 0; i < e->k; i++) {
+                    c->no_irq = 1;
+                    uint32_t vph = cpu_phys(c, c->pc); uint8_t vb = vph >> 13;
+                    if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                    uint16_t vo = vph & 0x1FFF;
+                    m->ovl[m->cur_ovl[vb]].vbits[vo >> 3] |= 1 << (vo & 7);
+                    if (!g_tcov) g_tcov = calloc(g_native_count, 1024);
+                    if (vb == g_native_table[e->ni].bank) g_tcov[e->ni][vo >> 3] |= 1 << (vo & 7); else g_tcov_other++;
+                    uint8_t op0 = cpu_read(c, c->pc), s0 = c->s; uint16_t p0 = c->pc;
+                    cpu_step(c);
+                    c->no_irq = 0;
+                    mark_entry(m, c, op0, s0, p0);
+                }
+                g_lock_checks++;
+                if (c->a != e->a || c->x != e->x || c->y != e->y || c->s != e->s || (c->p & ~F_T) != (e->p & ~F_T) ||
+                    c->pc != e->pc || memcmp(c->mpr, e->mpr, 8)) lock_fail(m, "regs", e);
+                budget -= e->fast;
+                timer_tick(m, e->fast);
+                continue;
+            }
+            goto interp;
+        }
         if (m->native_on && !m->trace_left) {
             int oi = m->cur_ovl[ph >> 13];
             int ni = m->ovl_native[oi];
@@ -299,7 +377,7 @@ static void run_cycles(pce_t *m, int budget) {
                 m->native_calls++;
                 int check = m->difftest_every && (m->native_calls % m->difftest_every) == 0;
                 if (check) { snap = *m; snap.psg_log = NULL; }
-                uint32_t n0 = c->ninstr; uint16_t pc0 = c->pc;
+                uint32_t n0 = c->ninstr; uint16_t pc0 = c->pc; uint8_t snap_bank = c->mpr[pc0 >> 13]; (void)snap_bank;
                 FILE *pl = m->psg_log; if (check) m->psg_log = NULL;
                 int cyc = g_native_table[ni].fn(c, budget);
                 m->psg_log = pl;
@@ -310,9 +388,15 @@ static void run_cycles(pce_t *m, int budget) {
                     *m = snap; m->psg_log = pl;
                     for (uint32_t i = 0; i < k; i++) {
                         /* interpreter replay without taking interrupts the native code would not take */
-                        uint8_t pend = c->irq_pending; c->irq_pending = 0;
+                        c->no_irq = 1;
+                        {   /* mark this instruction as checked native code */
+                            uint32_t vph = cpu_phys(c, c->pc); uint8_t vb = vph >> 13;
+                            if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                            uint16_t vo = vph & 0x1FFF;
+                            m->ovl[m->cur_ovl[vb]].vbits[vo >> 3] |= 1 << (vo & 7);
+                        }
                         cpu_step(c);
-                        c->irq_pending |= pend;
+                        c->no_irq = 0;
                     }
                     m->diff_checks++;
                     int bad = 0; char what[64] = "";
@@ -334,6 +418,10 @@ static void run_cycles(pce_t *m, int budget) {
                 }
                 m->native_instr += k;
                 int fast = c->speed ? cyc : cyc * 4;
+                if (g_lock_role == 1) {
+                    lev_t *e = lev_push(); e->native = 1; e->k = k; e->fast = fast; e->ni = ni; e->pc0 = pc0; e->bank0 = snap_bank;
+                    e->a = c->a; e->x = c->x; e->y = c->y; e->s = c->s; e->p = c->p; e->pc = c->pc; memcpy(e->mpr, c->mpr, 8);
+                }
                 budget -= fast;
                 timer_tick(m, fast);
                 continue;
@@ -345,8 +433,19 @@ static void run_cycles(pce_t *m, int budget) {
             fprintf(m->log, "T %02X:%04X %02X %02X %02X  A=%02X X=%02X Y=%02X S=%02X P=%02X\n", c->mpr[c->pc >> 13], c->pc,
                     cpu_read(c, c->pc), cpu_read(c, c->pc + 1), cpu_read(c, c->pc + 2), c->a, c->x, c->y, c->s, c->p);
         }
+        if (g_lock_role == 1) lev_push()->native = 0;
         uint32_t n0i = c->ninstr, iph = cpu_phys(c, c->pc);
+        uint8_t op0 = 0, s0 = c->s; uint16_t p0 = c->pc;
+        if (g_lock_role == 2) op0 = cpu_read(c, c->pc);
         int cyc = cpu_step(c);
+        if (g_lock_role == 2 && cyc >= 0) {
+            if (c->ninstr != n0i) {   /* an instruction ran (not just an interrupt being taken) */
+                uint8_t vb = iph >> 13; uint16_t vo = iph & 0x1FFF;
+                if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                m->ovl[m->cur_ovl[vb]].ibits[vo >> 3] |= 1 << (vo & 7);
+            }
+            mark_entry(m, c, op0, s0, p0);
+        }
         m->interp_instr += c->ninstr - n0i;
         if (g_iprof && m->native_on) { g_iprof[iph & 0x1FFFFF] += c->ninstr - n0i; g_ireason[why] += c->ninstr - n0i; }
         if (cyc < 0) { m->stop = 1; break; }
@@ -356,7 +455,7 @@ static void run_cycles(pce_t *m, int budget) {
     }
 }
 
-void pce_run_frame(pce_t *m) {
+static void frame_begin(pce_t *m) {
     vdc_t *v = &m->vdc;
     /* display window from VPR/VDW */
     int vsw = v->reg[0x0C] & 0x1F, vds = v->reg[0x0C] >> 8, vdw = (v->reg[0x0D] & 0x1FF) + 1;
@@ -366,41 +465,103 @@ void pce_run_frame(pce_t *m) {
     v->disp_end = v->disp_start + vdw;
     g_fb_h = vdw > 242 ? 242 : vdw;
     if (v->disp_end > 261) v->disp_end = 261;
+}
+
+static void line_pre(pce_t *m) {
+    vdc_t *v = &m->vdc;
+    if (m->line == v->disp_start) { v->line_ctr = 64; v->bg_y = v->reg[8]; }
+    /* raster compare: the counter keeps running through the blanking lines, so RCR can match below the picture */
+    if ((v->reg[6] & 0x3FF) == v->line_ctr && (v->reg[5] & 0x04)) { v->status |= 0x04; vdc_irq_update(m); }
+    if (m->line >= v->disp_start && m->line < v->disp_end) {
+        g_sprite_overflow = 0;
+        render_line(m, m->line - v->disp_start, v->bg_y);
+        if (g_sprite_overflow) g_sprite_ovf_lines++;
+        if (g_sprite_overflow && (v->reg[5] & 0x02)) { v->status |= 0x02; vdc_irq_update(m); }
+    }
+}
+
+static void line_post(pce_t *m) {
+    vdc_t *v = &m->vdc;
+    {
+        /* audio: 48 kHz / 15734.26 Hz lines */
+        m->audio.sample_frac += 48000.0 / 15734.26;
+        int n = (int)m->audio.sample_frac;
+        m->audio.sample_frac -= n;
+        int16_t buf[16];
+        audio_render(&m->audio, buf, n);
+        if (m->wav) { fwrite(buf, 4, n, m->wav); m->wav_samples += n; }
+        if (m->audio_cb) m->audio_cb(m, buf, n);
+    }
+    v->line_ctr++;
+    v->bg_y++;
+    if (m->line == v->disp_end) {
+        if (v->reg[5] & 0x08) v->status |= 0x20;
+        if (v->satb_pending || (v->reg[0x0F] & 0x10)) {
+            uint16_t s = v->reg[0x13];
+            for (int i = 0; i < 256; i++) v->satb[i] = v->vram[(s + i) & 0x7FFF];
+            v->satb_pending = 0;
+            if (v->reg[0x0F] & 0x01) v->status |= 0x08;
+        }
+        vdc_irq_update(m);
+    }
+}
+
+void pce_run_frame(pce_t *m) {
+    frame_begin(m);
     for (m->line = 0; m->line < LINES_PER_FRAME && !m->stop; m->line++) {
-        if (m->line == v->disp_start) { v->line_ctr = 64; v->bg_y = v->reg[8]; }
-        /* raster compare: the counter keeps running through the blanking lines, so RCR can match below the picture */
-        if ((v->reg[6] & 0x3FF) == v->line_ctr && (v->reg[5] & 0x04)) { v->status |= 0x04; vdc_irq_update(m); }
-        if (m->line >= v->disp_start && m->line < v->disp_end) {
-            g_sprite_overflow = 0;
-            render_line(m, m->line - v->disp_start, v->bg_y);
-            if (g_sprite_overflow) g_sprite_ovf_lines++;
-            if (g_sprite_overflow && (v->reg[5] & 0x02)) { v->status |= 0x02; vdc_irq_update(m); }
-        }
+        line_pre(m);
         run_cycles(m, CPU_CYC_PER_LINE);
-        {
-            /* audio: 48 kHz / 15734.26 Hz lines */
-            m->audio.sample_frac += 48000.0 / 15734.26;
-            int n = (int)m->audio.sample_frac;
-            m->audio.sample_frac -= n;
-            int16_t buf[16];
-            audio_render(&m->audio, buf, n);
-            if (m->wav) { fwrite(buf, 4, n, m->wav); m->wav_samples += n; }
-            if (m->audio_cb) m->audio_cb(m, buf, n);
-        }
-        v->line_ctr++;
-        v->bg_y++;
-        if (m->line == v->disp_end) {
-            if (v->reg[5] & 0x08) v->status |= 0x20;
-            if (v->satb_pending || (v->reg[0x0F] & 0x10)) {
-                uint16_t s = v->reg[0x13];
-                for (int i = 0; i < 256; i++) v->satb[i] = v->vram[(s + i) & 0x7FFF];
-                v->satb_pending = 0;
-                if (v->reg[0x0F] & 0x01) v->status |= 0x08;
-            }
-            vdc_irq_update(m);
-        }
+        line_post(m);
     }
     m->frame++;
+}
+
+/* globals that belong to the emulated machine (switched when two machines run side by side) */
+typedef struct { uint32_t epoch; int spr_ovf, fb_w, fb_h, dotclk; char bios[]; } pce_ctx_t;
+void *pce_ctx_new(void) { extern size_t bios_ctx_size(void); return calloc(1, sizeof(pce_ctx_t) + bios_ctx_size()); }
+void pce_ctx_save(void *p) {
+    extern void bios_ctx_save(void *); pce_ctx_t *x = p;
+    x->epoch = g_ovl_epoch; x->spr_ovf = g_sprite_overflow; x->fb_w = g_fb_w; x->fb_h = g_fb_h; x->dotclk = g_dotclk; bios_ctx_save(x->bios);
+}
+void pce_ctx_load(const void *p) {
+    extern void bios_ctx_load(const void *); const pce_ctx_t *x = p;
+    g_ovl_epoch = x->epoch; g_sprite_overflow = x->spr_ovf; g_fb_w = x->fb_w; g_fb_h = x->fb_h; g_dotclk = x->dotclk; bios_ctx_load(x->bios);
+}
+
+/* Lockstep check: machine a runs native code, b (interpreter only) replays every native call instruction by
+   instruction with the same interrupt points; registers are compared after every call, RAM after every line,
+   the rest of memory after every frame. Caller keeps a's globals loaded; b's live in b->lock_ctx. */
+void pce_run_frame_lockstep(pce_t *a, pce_t *b) {
+    void *ca = a->lock_ctx, *cb = b->lock_ctx;
+    frame_begin(a);
+    pce_ctx_save(ca); pce_ctx_load(cb); frame_begin(b); pce_ctx_save(cb); pce_ctx_load(ca);
+    for (int line = 0; line < LINES_PER_FRAME && !a->stop && !b->stop; line++) {
+        a->line = line; line_pre(a);
+        g_lock_role = 1; g_lev_n = 0; run_cycles(a, CPU_CYC_PER_LINE); g_lock_role = 0;
+        line_post(a);
+        pce_ctx_save(ca); pce_ctx_load(cb);
+        b->line = line; line_pre(b);
+        g_lock_role = 2; g_lev_i = 0; run_cycles(b, CPU_CYC_PER_LINE); g_lock_role = 0;
+        line_post(b);
+        if (g_lev_i != g_lev_n) { lock_fail(b, "event count", NULL); b->stop = 1; }
+        if (memcmp(a->ram, b->ram, sizeof a->ram)) { lock_fail(b, "ram", NULL); b->stop = 1; }
+        pce_ctx_save(cb); pce_ctx_load(ca);
+    }
+    a->frame++; b->frame++;
+    const char *what = NULL;
+    if (memcmp(a->cdram, b->cdram, sizeof a->cdram)) what = "cdram";
+    else if (memcmp(a->scdram, b->scdram, sizeof a->scdram)) what = "scdram";
+    else if (memcmp(a->vdc.vram, b->vdc.vram, sizeof a->vdc.vram) || memcmp(a->vdc.reg, b->vdc.reg, sizeof a->vdc.reg)) what = "vdc";
+    else if (memcmp(a->cram, b->cram, sizeof a->cram)) what = "cram";
+    else if (a->cpu.pc != b->cpu.pc || a->cpu.a != b->cpu.a || a->cpu.x != b->cpu.x || a->cpu.y != b->cpu.y || a->cpu.s != b->cpu.s ||
+             a->cpu.p != b->cpu.p || memcmp(a->cpu.mpr, b->cpu.mpr, 8) || a->cpu.speed != b->cpu.speed ||
+             a->cpu.irq_mask != b->cpu.irq_mask || a->cpu.irq_pending != b->cpu.irq_pending || a->cpu.halted != b->cpu.halted) what = "cpu";
+    if (what) {
+        lock_fail(b, what, NULL); b->stop = 1;
+        fprintf(b->log, "  native pc=%04X A=%02X X=%02X Y=%02X S=%02X P=%02X spd=%d mask=%X pend=%X halt=%d | interp pc=%04X A=%02X X=%02X Y=%02X S=%02X P=%02X spd=%d mask=%X pend=%X halt=%d\n",
+            a->cpu.pc, a->cpu.a, a->cpu.x, a->cpu.y, a->cpu.s, a->cpu.p, a->cpu.speed, a->cpu.irq_mask, a->cpu.irq_pending, a->cpu.halted,
+            b->cpu.pc, b->cpu.a, b->cpu.x, b->cpu.y, b->cpu.s, b->cpu.p, b->cpu.speed, b->cpu.irq_mask, b->cpu.irq_pending, b->cpu.halted);
+    }
 }
 
 void pce_load_volatile(pce_t *m, const char *path) {
