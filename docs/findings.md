@@ -123,3 +123,13 @@ transitions disable the BG, so the old renderer flashed red. Lines outside the a
   instruction stream, which exposed a recompiler fall-through bug at 71 overlap spots (fixed).
 - The old snapshot difftest re-raised interrupts the native code had acknowledged during its replay (fixed with a
   CPU flag that holds interrupts off instead).
+
+## Coverage push 2026-12-25 (0.6.9)
+- Stage packages by disc sector: prologue $251, Stage 1 $5C1, then $7D1 $931 $A91 $BF1 (save +$02 bits 0-3), $D51 $EB1
+  $1011 $1173 (+$03 bits 0-3), $12D1 (+$04 bit 0), $1611 (+$04 bit 2), final $18D1 (+$05 bit 0). Other bits fall back to
+  the prologue. Stage 1 and the $13F0 package can't be warped to: $13F0 loads after Stage 6 is played on.
+- Suite 2 (24 lockstep runs: chained play as Maria from the start, chained play with a new seed, every valid stage start
+  for 120k frames with one-hit bosses as both characters): 1.06 billion native calls, 0 differences. It found 431
+  instructions in five bank versions with no translation (6C_671A7639 alone 317, from Maria's prologue/Stage 1); added.
+- After the rerun: 0 interpreted, 0 outside any translation. Distinct functions 3,729: 2,405 full, 660 partial,
+  541 not reached, 97 static-only, 26 HLE.

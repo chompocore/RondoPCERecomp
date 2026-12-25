@@ -1,1 +1,1 @@
-#define RONDO_VERSION "0.6.8"
+#define RONDO_VERSION "0.6.9"
