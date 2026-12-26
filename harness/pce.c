@@ -235,12 +235,29 @@ static int ovl_lookup(pce_t *m, uint8_t bank) {
     for (int i = 0; i < m->novl; i++) if (m->ovl[i].hash == h && m->ovl[i].bank == bank) return i;
     if (m->novl == m->ovl_cap) { m->ovl_cap = m->ovl_cap ? m->ovl_cap * 2 : 64; m->ovl = realloc(m->ovl, m->ovl_cap * sizeof *m->ovl); }
     struct ovl *o = &m->ovl[m->novl];
-    o->hash = h; o->bank = bank; memset(o->bits, 0, sizeof o->bits); memset(o->vbits, 0, sizeof o->vbits); memset(o->ibits, 0, sizeof o->ibits); memset(o->fbits, 0, sizeof o->fbits);
+    o->hash = h; o->bank = bank; memcpy(o->img, buf, sizeof o->img); memset(o->bits, 0, sizeof o->bits); memset(o->vbits, 0, sizeof o->vbits); memset(o->ibits, 0, sizeof o->ibits); memset(o->fbits, 0, sizeof o->fbits);
     if (m->outdir) {
         char p[512]; snprintf(p, sizeof p, "%s/ovl/bank_%02X_%08X.bin", m->outdir, bank, h);
         FILE *f = fopen(p, "wb"); if (f) { fwrite(buf, 1, 0x2000, f); fclose(f); }
     }
     return m->novl++;
+}
+
+
+/* Bank version that the instruction at bank:off belongs to. Writes to bytes that never ran do not re-identify a bank,
+ * so an address that runs for the first time is compared with the image the version was identified from. */
+static int ovl_cur(pce_t *m, uint8_t bank, uint16_t off) {
+    if (!m->bank_dirty[bank] && m->cur_ovl[bank] >= 0 && bank >= 0x68 && bank < 0x88) {
+        const struct ovl *o = &m->ovl[m->cur_ovl[bank]];
+        if (!(o->bits[off >> 3] >> (off & 7) & 1)) {
+            uint8_t op = pce_read(m, (uint32_t)bank << 13 | off);
+            int n = (op == 0x73 || op == 0xC3 || op == 0xD3 || op == 0xE3 || op == 0xF3) ? 7 : 3;
+            for (int i = 0; i < n && off + i < 0x2000; i++)
+                if (!m->volatile_map[bank][off + i] && pce_read(m, (uint32_t)bank << 13 | (off + i)) != o->img[off + i]) { pce_mark_dirty(m, bank); break; }
+        }
+    }
+    if (m->bank_dirty[bank] || m->cur_ovl[bank] < 0) { m->cur_ovl[bank] = ovl_lookup(m, bank); m->bank_dirty[bank] = 0; }
+    return m->cur_ovl[bank];
 }
 
 extern uint8_t (*g_tcov)[1024]; extern long g_tcov_other;
@@ -314,7 +331,7 @@ static void mark_entry(pce_t *m, cpu6280 *c, uint8_t op, uint8_t s0, uint16_t pc
     if (!ent && c->s == (uint8_t)(s0 - 3) && op != 0x08 && op != 0x48 && op != 0x5A && op != 0xDA && c->pc != (uint16_t)(pc0 + 1)) ent = 1;
     if (!ent) return;
     uint32_t ph = cpu_phys(c, c->pc); uint8_t b = ph >> 13; uint16_t o = ph & 0x1FFF;
-    if (m->bank_dirty[b] || m->cur_ovl[b] < 0) { m->cur_ovl[b] = ovl_lookup(m, b); m->bank_dirty[b] = 0; }
+    ovl_cur(m, b, o);
     m->ovl[m->cur_ovl[b]].fbits[o >> 3] |= 1 << (o & 7);
 }
 
@@ -326,7 +343,7 @@ static void run_cycles(pce_t *m, int budget) {
         if (m->cov) m->cov[ph >> 3] |= 1 << (ph & 7);
         {
             uint8_t bank = ph >> 13;
-            if (m->bank_dirty[bank] || m->cur_ovl[bank] < 0) { m->cur_ovl[bank] = ovl_lookup(m, bank); m->bank_dirty[bank] = 0; }
+            ovl_cur(m, bank, ph & 0x1FFF);
             uint16_t off = ph & 0x1FFF;
             m->ovl[m->cur_ovl[bank]].bits[off >> 3] |= 1 << (off & 7);
         }
@@ -340,7 +357,7 @@ static void run_cycles(pce_t *m, int budget) {
                 for (uint32_t i = 0; i < e->k; i++) {
                     c->no_irq = 1;
                     uint32_t vph = cpu_phys(c, c->pc); uint8_t vb = vph >> 13;
-                    if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                    ovl_cur(m, vb, vph & 0x1FFF);
                     uint16_t vo = vph & 0x1FFF;
                     m->ovl[m->cur_ovl[vb]].vbits[vo >> 3] |= 1 << (vo & 7);
                     if (!g_tcov) g_tcov = calloc(g_native_count, 1024);
@@ -391,7 +408,7 @@ static void run_cycles(pce_t *m, int budget) {
                         c->no_irq = 1;
                         {   /* mark this instruction as checked native code */
                             uint32_t vph = cpu_phys(c, c->pc); uint8_t vb = vph >> 13;
-                            if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                            ovl_cur(m, vb, vph & 0x1FFF);
                             uint16_t vo = vph & 0x1FFF;
                             m->ovl[m->cur_ovl[vb]].vbits[vo >> 3] |= 1 << (vo & 7);
                         }
@@ -441,7 +458,7 @@ static void run_cycles(pce_t *m, int budget) {
         if (g_lock_role == 2 && cyc >= 0) {
             if (c->ninstr != n0i) {   /* an instruction ran (not just an interrupt being taken) */
                 uint8_t vb = iph >> 13; uint16_t vo = iph & 0x1FFF;
-                if (m->bank_dirty[vb] || m->cur_ovl[vb] < 0) { m->cur_ovl[vb] = ovl_lookup(m, vb); m->bank_dirty[vb] = 0; }
+                ovl_cur(m, vb, iph & 0x1FFF);
                 m->ovl[m->cur_ovl[vb]].ibits[vo >> 3] |= 1 << (vo & 7);
             }
             mark_entry(m, c, op0, s0, p0);

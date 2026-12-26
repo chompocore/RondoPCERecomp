@@ -65,7 +65,7 @@ typedef struct pce {
     /* overlay-aware coverage: banks are re-identified after bulk loads */
     uint32_t bank_hash[256];
     uint8_t  bank_dirty[256];
-    struct ovl { uint32_t hash; uint8_t bank; uint8_t bits[1024]; uint8_t vbits[1024]; uint8_t ibits[1024]; uint8_t fbits[1024]; } *ovl;
+    struct ovl { uint8_t img[0x2000]; uint32_t hash; uint8_t bank; uint8_t bits[1024]; uint8_t vbits[1024]; uint8_t ibits[1024]; uint8_t fbits[1024]; } *ovl;
     int novl, ovl_cap;
     int is_shadow; void *lock_ctx;   /* lockstep testing */
     int cur_ovl[256];

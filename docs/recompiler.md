@@ -39,7 +39,9 @@ in the bank's window plus targets seen at run time; code reachable from no entry
 each one a status: FULL (every instruction checked as native), PARTIAL (ran and checked, some paths not reached),
 NOT-RUN (translated from earlier recordings, not reached by these runs), STATIC-ONLY (discovered code never seen
 running), INTERPRETED, or HLE (System Card calls the player replaces with C). It also lists instructions that ran
-outside any translation. `tools/recipe_add.py` adds such instructions to their recipe entries.
+outside any translation. `tools/recipe_add.py` adds such instructions to their recipe entries;
+`tools/recipe_merge.py` adds everything a set of lockstep runs found, including new bank versions, and completes the
+translation the player would pick when several match the same bank image.
 
 Overlapping instruction streams (a jump into the middle of another instruction) are translated as separate
 labels; straight-line code only falls through when the next label in the output is the next instruction.

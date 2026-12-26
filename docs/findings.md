@@ -109,7 +109,7 @@ transitions disable the BG, so the old renderer flashed red. Lines outside the a
 - Ending packages (bank 6A directory at $7687, pairs of [script ptr, LBA]): Richter $25FF+$265B (handler $7780),
   Maria $2687+$26E3 (handler $76D9), third $2577+$25D3 (handler $76D9, Maria's). Ending scripts on disc start
   with `00 00 00 00 01 00 00 00 08 00 00 nn`: $25D3 (nn = $0D, track 19), $25F3 (21), $267C (20), $2704 (21).
-  So the third ending is a Maria-side variant. Not triggered by: 100% save as Maria, save +$24, maiden bytes.
+  Correction (0.7.0): $2577+$25D3 is not an ending but a one-time scene after stage $8A, see below.
 
 ## Function-by-function check 2026-12-17 (0.6.8)
 - Lockstep shadow machine (`PCE_LOCKSTEP=1`) replayed every native call of 57 runs (boot, prologue, chained play
@@ -133,3 +133,21 @@ transitions disable the BG, so the old renderer flashed red. Lines outside the a
   instructions in five bank versions with no translation (6C_671A7639 alone 317, from Maria's prologue/Stage 1); added.
 - After the rerun: 0 interpreted, 0 outside any translation. Distinct functions 3,729: 2,405 full, 660 partial,
   541 not reached, 97 static-only, 26 HLE.
+
+## Every loadable stage 2026-12-25 (0.7.0)
+- Package loader: 6A:$6FD8 (A = index), directory at 6A:$74D1, 5 bytes per entry [LBA+$0F32 lo/mid/hi][script ptr].
+  Script: 00 b4 b5 b6 maps banks ($68 + b) at $8000/$A000/$C000; 01/02/03 off n loads n sectors to $8000/$9000/$9400;
+  $80-$83 are unpack/copy steps; $C0 lo hi jumps; $FF ends.
+- Stage ID $81 -> directory index: $74B1+n (IDs $00-$10), $74C2+n (IDs $80-$8E). Selector 6A:$6CA6: after stage n comes
+  ($80|n)&$FE, plus 1 when $8C >= 5. IDs with bit 6 set load stage n directly.
+- IDs $83-$8A and $8E (code from sectors $71D $87D $9DD $B3D $C9D $DFD $F5D $10BD $16BD) were missing from every earlier
+  recording, so up to 0.6.9 they ran partly interpreted (92-96% native, results identical).
+- The "third ending" ($2577+$25D3, CD track 19): 69:$5229 loads it after stage $8A when save slot byte $7D25 is 0, and
+  69:$5483 then sets that byte. The game continues with stage $0C.
+- Scenes chosen by $9A bit 1 (69:$528C): directory entries $02/$03 and $0A-$0F, by stage ID (4, 7, 9, other).
+- Forcing boss health ($32B8) to 1 in stage $85 crashes the game's own code, on the interpreter too.
+- Bank tracking fix: writes to bytes that never ran did not re-identify a bank, so new code was filed under the old version.
+- Final check (124 lockstep runs: every stage as both characters, boss fights, deaths, scenes, chained play): 2.94 billion
+  native calls, 0 differences; 177,958 of 245.7 billion instructions interpreted. Over the last four suites (406 runs)
+  134,463 of 184,276 translated instructions were checked as native; the rest was not reached. 90 instructions seen in
+  the final suite are still outside any translation (70_BED88F29, 70_8F200E21, 6E_27A84C29, 70_0D86D052).
