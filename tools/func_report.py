@@ -61,15 +61,11 @@ def flow(img, i, win):
     return nxt, calls
 
 def hle_entries(rom):
-    # System Card calls the player replaces with C (bios_hle.c: every jump-table entry not in passthrough[], and the
-    # interrupt vectors) never run as 6280 code
+    # System Card calls the player replaces with C (bios_hle.c: the jump-table entries below FIRST_ROM_CALL and
+    # the reset vector) never run as 6280 code
     src = open(os.path.join(here, '../harness/bios_hle.c')).read()
-    ncalls = len(re.findall(r'"[^"]*"', re.search(r'names\[\]\s*=\s*\{(.*?)\};', src, re.S).group(1)))
-    passthru = {int(x) for x in re.search(r'passthrough\[\]\s*=\s*\{(.*?)\}', src).group(1).split(',')}
-    ent = {i * 3 for i in range(ncalls) if i not in passthru}
-    for i in range(5):
-        ent.add((rom[0x1FF6 + i * 2] | rom[0x1FF7 + i * 2] << 8) & 0x1FFF)
-    return ent
+    ent = {i * 3 for i in range(int(re.search(r'define FIRST_ROM_CALL (\d+)', src).group(1)))}
+    return ent | {(rom[0x1FFE] | rom[0x1FFF] << 8) & 0x1FFF}
 
 def main():
     disc = data_track(sys.argv[1]); rom = open(sys.argv[2], 'rb').read()[-0x40000:]

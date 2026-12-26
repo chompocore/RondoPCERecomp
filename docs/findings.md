@@ -151,3 +151,24 @@ transitions disable the BG, so the old renderer flashed red. Lines outside the a
   native calls, 0 differences; 177,958 of 245.7 billion instructions interpreted. Over the last four suites (406 runs)
   134,463 of 184,276 translated instructions were checked as native; the rest was not reached. 90 instructions seen in
   the final suite are still outside any translation (70_BED88F29, 70_8F200E21, 6E_27A84C29, 70_0D86D052).
+
+## Complete translation 2026-12-26 (0.8.0)
+- Final suite (124 lockstep runs, new random input): 246.1 billion instructions, 3.00 billion native calls checked, 0
+  differences, **0 instructions interpreted**. Outside native code remain only the 16 System Card calls that drive the CD
+  unit, the ADPCM chip and the backup RAM, and the reset.
+- Direct test (`harness/fntest.c`): 284,775 of 284,792 translated instructions run from random states and compared with
+  the interpreter (registers, all memory, video, cycles): 0 differences in 13.7 million runs. The other 17 are those
+  entry points.
+- Generator bug found by it: CSL and CSH counted themselves twice (3 cycles too many).
+- The static search guessed the wrong 8 KB window for some banks and did not follow jump tables. From one run's recording
+  it now finds 98,567 instructions that other runs executed, misses 7,515, and contradicts what ran once.
+- System Card calls from ex_getver ($E05A) on, and its interrupt handlers, now run the ROM's own code. The C versions
+  differed: ex_dotmod and ex_satclr did nothing, ex_scrmod, ex_scrsiz, ex_setvec, ex_joysns and ex_memopen left out side
+  effects. Pictures of the intro, menus and two stages are identical before and after.
+- The remaining C calls were compared with the ROM's code on a register-level CD unit, from random states. Fixed: cd_fade
+  $A/$E fade the ADPCM channel, not the CD (Rondo only uses $C); bank transfers (cd_read, ad_read, ad_write modes 2-6) no
+  longer leave the bank mapped; return values of ad_stat, ad_stop, ad_reset and cd_fade; bm_read stops at the end of the
+  file; bm_delete reports a missing file. Known difference: cd_base's A register, and bm_free always answers 1792 bytes.
+- Original race: until frame 9 (117 with the ROM's own CD code) the game uses the System Card's vblank handler, which
+  restores the VDC register from $F7, while the game keeps its own copy in $4F. An interrupt between selecting MAWR and
+  writing it shifts a VRAM copy by one word. Later the game uses its own handler.

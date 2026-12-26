@@ -26,7 +26,7 @@ disc = data_track(sys.argv[1])
 out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(here, '../harness/native')
 rom = open(sys.argv[3], 'rb').read()[-0x40000:] if len(sys.argv) > 3 else None
 skip_rom = False
-tmp = tempfile.mkdtemp()
+tmp = os.environ.get('RONDO_KEEP') or tempfile.mkdtemp()   # RONDO_KEEP: folder that keeps the bank images (for fntest)
 cur = None; bad = 0; n = 0
 def finish():
     global bad, n

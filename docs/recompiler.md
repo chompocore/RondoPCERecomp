@@ -15,7 +15,7 @@ The trace harness records, per bank version, a snapshot (`bank_BB_HASH.bin`) and
 - Straight-line code falls through; any taken branch / jump / call / return sets `c->pc` and goes to `top`,
   which checks: cycle budget, pending interrupts, the code window still maps this bank, and the overlay epoch.
   Anything else returns to the dispatcher (interpreter takes over for one instruction or more).
-- Kept interpreted: BIOS HLE traps ($FB), BRK, bytes in volatile.txt, banks $00 (BIOS stubs) and $F8 (RAM).
+- Kept interpreted: BIOS HLE traps ($FB), bytes in volatile.txt, banks $00 (BIOS stubs) and $F8 (RAM).
 - SET (T flag) is handled locally: the following ALU op is emitted in both forms.
 - Block moves call the shared `cpu_block`; ALU helpers (`cpu_adc/sbc/cmp`) are shared with the interpreter.
 
@@ -48,7 +48,13 @@ labels; straight-line code only falls through when the next label in the output 
 
 ## Full native coverage (0.6.x)
 - **System Card**: its banks are translated from the user's own dump (recipe `R` lines). Entry points the HLE
-  handles (`g_bios_icept`) exit native code so the HLE still runs them.
+  handles (`g_bios_icept`) exit native code so the HLE still runs them. Only calls that drive the CD unit, the ADPCM
+  chip or the backup RAM (IDs 0-29) and the reset vector are replaced; all others, and the interrupt handlers, run the
+  ROM's own code.
+- **Direct test** (`harness/fntest.c`): starts native code at every translated instruction with random registers, zero
+  page, stack and bank mapping, replays it on the interpreter and compares the whole machine and the cycle count. It
+  needs no gameplay. Get the bank images with `RONDO_KEEP=DIR python3 tools/gen_from_disc.py DISC.iso OUT SYSCARD.pce`,
+  then link `fntest.c` like `pcerun` but without `pcerun.c` and `pce.c`, and run `fntest DIR DISC.iso SYSCARD.pce 64 14`.
 - **Code in RAM** (bank F8) and **statically discovered code**: the opcode byte is checked live and every
   operand is read live, which is exactly what the interpreter would execute. A wrong guess or rewritten code just
   falls back to the interpreter for that instruction.
@@ -60,3 +66,9 @@ labels; straight-line code only falls through when the next label in the output 
   branches, fall-through paths and in-bank JSR/JMP targets (the bank's window is inferred from recorded calls).
   Discovered code never marks bytes as code for SMC detection, so data writes can't be mistaken for code changes.
 - `tools/rekey.py` re-hashes recorded overlays after `volatile.txt` changes.
+- **CD unit test mode** (`PCE_LLE=1`, `harness/cd_unit.c`): a register-level CD unit (SCSI bus, drive commands, ADPCM
+  chip with DMA, fader, backup RAM), so the System Card's own CD and ADPCM code runs instead of `bios_hle.c`. Loading is
+  slower, because the ROM copies every byte itself. Use a `.cue` image: the ROM needs the track list.
+- **Static search** (`tools/discover.py`): follows branches, calls, jump tables (`LDA t,Y / STA z / LDA t+1,Y / STA z+1 /
+  JMP (z)`, the push / RTS form, `JMP (t,X)`) and, in `tools/recipe_merge.py` with `RONDO_ALL=1`, entries from other
+  banks. Finds may overlap each other but never recorded code; all are translated with a live check of their bytes.

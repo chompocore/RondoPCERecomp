@@ -13,7 +13,7 @@ typedef struct audio {
     uint8_t sel, main_lr, lfo_freq, lfo_ctrl;
     /* ADPCM */
     const uint8_t *ad_ram; uint32_t ad_pos, ad_end; double ad_rate, ad_frac;
-    int ad_sig, ad_step, ad_on; float ad_last, ad_vol;
+    int ad_sig, ad_step, ad_on; float ad_last, ad_vol, ad_fade;
     double sample_frac;
     /* CD-DA (positions in 44.1 kHz stereo samples from the start of the disc image) */
     int cd_on, cd_repeat;

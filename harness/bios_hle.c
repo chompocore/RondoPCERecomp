@@ -93,6 +93,7 @@ static int bram_io(pce_t *m, cpu6280 *c, int write) {
     if (f) { have = fread(data, 1, sizeof data, f); fclose(f); }
     if (!write) {
         if (!f) return 1;
+        if (off + len > have) { len = off < have ? have - off : 0; ZP(m, CL) = len; ZP(m, CH) = len >> 8; }   /* stops at the end */
         for (unsigned i = 0; i < len && off + i < sizeof data; i++) cpu_write(c, buf + i, data[off + i]);
         return 0;
     }
@@ -185,14 +186,13 @@ static void cd_read(pce_t *m, cpu6280 *c) {
     if (mode == 0 || mode == 1) {
         for (unsigned i = 0; i < bytes; i++) { cpu_write(c, addr + i, src[i]); if ((i & 0x1FFF) == 0 || i == bytes - 1) pce_mark_dirty(m, cpu_phys(c, addr + i) >> 13); }
     } else if (mode >= 2 && mode <= 6) {
-        /* map bank BL into MPR[mode] window and fill consecutive banks */
+        /* fill consecutive banks from BL on; the ROM maps them at MPR[mode] only while it copies */
         uint8_t bank = ZP(m, BL);
         for (unsigned i = 0; i < bytes; i++) {
             uint32_t ph = ((uint32_t)(bank + (i >> 13)) << 13) | (i & 0x1FFF);
             pce_write(m, ph, src[i]);
             pce_mark_dirty(m, ph >> 13);
         }
-        c->mpr[mode] = bank;
     } else if (mode == 0xFE || mode == 0xFF) {
         for (unsigned i = 0; i + 1 < bytes; i += 2)
             m->vdc.vram[(addr + i / 2) & 0x7FFF] = src[i] | (src[i + 1] << 8);
@@ -242,6 +242,13 @@ static void boot(pce_t *m, cpu6280 *c) {
     m->vdc.reg[9] = 0x0010;   /* 64x32 BAT */
     m->vdc.reg[0x0A] = 0x0202; m->vdc.reg[0x0B] = 0x041F; m->vdc.reg[0x0C] = 0x0F02; m->vdc.reg[0x0D] = 0x00EF; m->vdc.reg[0x0E] = 0x0003;
     if (m->verbose) fprintf(m->log, "boot: IPL blk=%u n=%u -> $%04X jmp $%04X mpr2-6=%02X..\n", blk, bln, sta, jmp, c->mpr[2]);
+    if (m->lle) {   /* what the ROM's boot reads from the disc: data track start (cd_base), first and last track, end of the disc */
+        long s = 0, e = m->ntoc ? m->toc[m->ntoc - 1].start + m->toc[m->ntoc - 1].frames + 150 : 0;
+        for (int i = m->ntoc - 1; i >= 0; i--) if (!m->toc[i].audio) s = m->toc[i].start;
+        for (int i = 0; i < 2; i++) { RAMB(m, 0x2274 + i * 3) = s >> 16; RAMB(m, 0x2275 + i * 3) = s >> 8; RAMB(m, 0x2276 + i * 3) = s; }
+        RAMB(m, 0x226A) = 1; RAMB(m, 0x226B) = tobcd(m->ntoc ? m->toc[m->ntoc - 1].track : 1);
+        RAMB(m, 0x226C) = tobcd(e / 4500); RAMB(m, 0x226D) = tobcd(e / 75 % 60); RAMB(m, 0x226E) = tobcd(e % 75);
+    }
     c->pc = jmp;
 }
 
@@ -254,24 +261,17 @@ int bios_hle_trap(void *ctx, cpu6280 *c) {
     return bios_hle_exec(m, c, id);
 }
 
-/* Real System Card mode: calls listed here run the ROM's own code; everything else is intercepted. */
-static const uint8_t passthrough[] = { 32, 60, 61, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75 };
+/* Real System Card mode: only what drives the CD unit, the ADPCM chip and the backup RAM is replaced by C (calls 0-29:
+   cd_*, ad_*, bm_*, and the reset vector). Everything else, interrupt handlers included, runs the ROM's own code. */
+#define FIRST_ROM_CALL 30   /* ex_getver */
 #define MAGIC_PC 0xFFF2
 int16_t g_bios_icept[0x2000];
 #define icept g_bios_icept
 
 void bios_real_install(pce_t *m) {
     for (int i = 0; i < 0x2000; i++) icept[i] = -1;
-    for (int i = 0; i < NCALLS; i++) {
-        int pass = 0;
-        for (unsigned k = 0; k < sizeof passthrough; k++) if (passthrough[k] == i) pass = 1;
-        if (!pass) icept[i * 3] = i;
-    }
-    static const int vec_ids[5] = { STUB_IRQ2, STUB_IRQ1, STUB_TIMER, STUB_NMI, STUB_RESET };
-    for (int i = 0; i < 5; i++) {
-        uint16_t v = m->rom[0x1FF6 + i * 2] | (m->rom[0x1FF7 + i * 2] << 8);
-        icept[v & 0x1FFF] = vec_ids[i];
-    }
+    for (int i = m->lle ? 24 : 0; i < FIRST_ROM_CALL; i++) icept[i * 3] = i;   /* PCE_LLE=1: cd_unit.c instead, saves stay files */
+    icept[(m->rom[0x1FFE] | (m->rom[0x1FFF] << 8)) & 0x1FFF] = STUB_RESET;
     g_hookret = 0xFFF0;
     icept[0x1FF0] = STUB_HOOKRET;
     H.rnd = 0x1234567;
@@ -342,10 +342,13 @@ static int bios_hle_exec(pce_t *m, cpu6280 *c, uint8_t id) {
     case 8:                                                         /* cd_pause: keep the position for a $C0 resume */
         if (m->audio.cd_on) cd_cur = (long)(m->audio.cd_pos / 588);
         m->audio.cd_on = 0; c->a = 0; break;
-    case 15:                                                        /* cd_fade: A = 0 restore, 8/C fade out (6 s / 2.5 s) */
-        if (c->a == 0) { m->audio.cd_vol = 1.0f; m->audio.cd_fade = 0; m->audio.ad_vol = 1.0f; }
-        else m->audio.cd_fade = -1.0f / (48000.0f * ((c->a & 4) ? 2.5f : 6.0f));
-        c->a = 0; break;
+    case 15: {                                                      /* cd_fade: 0 restore, 8/C fade out the CD, A/E the ADPCM (6 s / 2.5 s) */
+        audio_t *a = &m->audio; float s = -1.0f / (48000.0f * ((c->a & 4) ? 2.5f : 6.0f));
+        c->a &= 0x0F;
+        if (!(c->a & 8)) { a->cd_vol = a->ad_vol = 1.0f; a->cd_fade = a->ad_fade = 0; }
+        else if (c->a & 2) a->ad_fade = s; else a->cd_fade = s;
+        break;
+    }
     case 1: case 2: case 4: case 9: c->a = 0; break;
     case 6:  cd_play(m, c); break;                                  /* cd_play */
     case 10: cd_subq(m, c); break;
@@ -383,7 +386,7 @@ static int bios_hle_exec(pce_t *m, cpu6280 *c, uint8_t id) {
     case 76: colorcmd(m); break;
     case 26: c->a = bram_io(m, c, 0); break;                           /* bm_read */
     case 27: c->a = bram_io(m, c, 1); break;                           /* bm_write */
-    case 28: { char p[256]; bram_path(m, p, sizeof p); remove(p); c->a = 0; break; } /* bm_delete */
+    case 28: { char p[256]; bram_path(m, p, sizeof p); static int r; if (!m->is_shadow) r = remove(p) ? 1 : 0; c->a = r; break; }   /* the lockstep shadow shares the folder */ /* bm_delete */
     case 25: ZP(m, CL) = 0x00; ZP(m, CH) = 0x07; c->a = 0; break;       /* bm_free: 1792 bytes */
     case 24: c->a = 0; break;                                          /* bm_format */
     case 33: {                                                         /* ex_joysns */
@@ -392,8 +395,14 @@ static int bios_hle_exec(pce_t *m, cpu6280 *c, uint8_t id) {
         RAMB(m, 0x222D) = now & ~old;
         break;
     }
-    case 16: case 22: adpcm_stop(&m->audio); c->a = 0; break;          /* ad_reset / ad_stop */
-    case 23: c->a = m->audio.ad_on ? 1 : 0; c->x = c->a; break;        /* ad_stat */
+    case 16: adpcm_stop(&m->audio); m->audio.ad_end = 0; c->a = 0x6F; break;   /* ad_reset */
+    case 22: adpcm_stop(&m->audio); c->a = 0x60; break;                /* ad_stop */
+    case 23: {                                                         /* ad_stat: A = playing, X = 1 played to the end, 4 less than half the RAM left */
+        audio_t *a = &m->audio;
+        c->a = a->ad_on ? 0x20 : 0;
+        c->x = a->ad_on ? (a->ad_end - a->ad_pos < 0x10000 ? 4 : 0) : a->ad_end && a->ad_pos >= a->ad_end ? 1 : 0;
+        break;
+    }
     case 17: {                                                          /* ad_trans: CD -> ADPCM RAM */
         uint32_t lba = (ZP(m, CL) << 16) | (ZP(m, CH) << 8) | ZP(m, DL);
         uint16_t dst = ZP(m, DH) ? m->adpcm_wr : (ZP(m, BL) | (ZP(m, BH) << 8));
@@ -423,7 +432,7 @@ static int bios_hle_exec(pce_t *m, cpu6280 *c, uint8_t id) {
                 else m->adpcm[a] = (i & 1) ? (*w >> 8) : (*w & 0xFF);
             }
         }
-        if (mode >= 2 && mode <= 6) c->mpr[mode] = ZP(m, BL);
+        if (id == 19) m->adpcm_wr = ad + n;
         if (m->verbose > 1) fprintf(m->log, "  %s adpcm %04X %s mode=%02X addr=%04X len=%u\n", names[id], ad, id == 18 ? "->" : "<-", mode, addr, n);
         c->a = 0; break;
     }

@@ -22,6 +22,12 @@ typedef struct vdc {
     int disp_start, disp_end;
 } vdc_t;
 
+typedef struct {           /* CD unit at register level (cd_unit.c, PCE_LLE=1) */
+    uint8_t phase, req, ack, ien, flags, data, status, sense, reset, lr, dma, adctl, rate, rdbuf, playing, ended, paused, at_end;
+    uint8_t cmd[10], buf[2048], bram[2048], bram_on; int ncmd, bn, bi, left; uint32_t lba; long astart, ncmds;
+    uint16_t addr, rd, wr, len;
+} cdu_t;
+
 typedef struct pce {
     cpu6280 cpu;
     uint8_t rom[0x40000];     /* banks $00-$1F (System Card) */
@@ -42,7 +48,7 @@ typedef struct pce {
     FILE *psg_log;
     /* CD */
     uint8_t *disc; long disc_sectors;  /* data track, 2048-byte sectors, LBA 0 = track start */
-    uint8_t cd_regs[16];
+    uint8_t cd_regs[16]; int lle; cdu_t cdu;
     uint8_t adpcm[0x10000];
     int adpcm_playing;
     uint16_t adpcm_wr;

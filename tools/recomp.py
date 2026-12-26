@@ -205,7 +205,9 @@ def translate_insn(off, b, after_set, next_off):
             if mk & (1 << i): s.append(f'c->a = c->mpr[{i}];'); break
     elif mn in ('CSL','CSH'):
         s.append(f'c->speed = {1 if mn == "CSH" else 0};')
-        ex = f'c->pc = {nxt}; c->ninstr += 1; return cyc + {cyc};'
+        ex = f'c->pc = {nxt}; return cyc;'   # the label already counted the instruction and its cycles
+    elif mn == 'BRK':
+        ex = f'c->pc = (uint16_t)(wb + 0x{off + 2:04X}); cpu_interrupt(c, 0xFFF6, 1); goto top;'
     elif mn == 'SET':
         s.append('T = 1;')
         return s, cyc, 'SET'
@@ -230,13 +232,13 @@ def translate_overlay(bank, h, code, cov, dsc=None):
         op = code[off]
         mn, mode = OP.get(op, ('NOP', 'imp'))
         n = 1 + M[mode][0]
-        if op in (0xFB, 0x00):
+        if op == 0xFB:
             continue
         # an instruction that runs past the end of the bank reads its last operand bytes from the next window, live
         vol = VOLATILE.get(bank, ()) if bank not in RAM_BANKS else ()
         insn[off] = bytes(code[off:off + n]) + bytes(max(0, off + n - 0x2000))
         if off in vol: opchk[off] = code[off]   # opcode byte is patched at runtime: translate the observed one, checked live
-        live = bank in RAM_BANKS or off in found
+        live = bank in RAM_BANKS or off in found or op == 0x00   # BRK: 00 is mostly unwritten memory, so it never identifies a bank version
         dyn[off] = {i - off: f'MR((uint16_t)(wb + 0x{i:04X}))' for i in range(off + 1, off + n) if i in vol or live or i >= 0x2000}
         if live: opchk[off] = code[off]
     codemap = bytearray(1024)

@@ -84,6 +84,8 @@ uint8_t vdc_read(pce_t *m, int port) {
     return 0;
 }
 
+#include "cd_unit.c"
+
 /* ---------------- memory map ---------------- */
 uint8_t pce_read(void *ctx, uint32_t a) {
     pce_t *m = ctx;
@@ -92,6 +94,7 @@ uint8_t pce_read(void *ctx, uint32_t a) {
     if (bank >= 0x68 && bank < 0x80) return m->scdram[a - 0x68 * 0x2000];
     if (bank >= 0x80 && bank < 0x88) return m->cdram[a - 0x80 * 0x2000];
     if (bank >= 0xF8 && bank < 0xFC) return m->ram[off];
+    if (bank == 0xF7 && m->cdu.bram_on) return off < 0x800 ? m->cdu.bram[off] : 0xFF;
     if (bank == 0xFF) {
         switch (off & 0x1C00) {
         case 0x0000: return vdc_read(m, off & 3);
@@ -115,6 +118,7 @@ uint8_t pce_read(void *ctx, uint32_t a) {
             if ((off & 3) == 3) return m->cpu.irq_pending;
             return 0;
         case 0x1800:
+            if (m->lle && (off & 0xFF) < 16) return cdu_read(m, off & 15);
             if (off == 0x18C1) return 0xAA;   /* Super System Card signature */
             if (off == 0x18C2) return 0x55;
             if (off == 0x18C3) return 0x03;
@@ -152,6 +156,7 @@ void pce_write(void *ctx, uint32_t a, uint8_t v) {
     }
     if (bank >= 0x68 && bank < 0x80) { m->scdram[a - 0x68 * 0x2000] = v; return; }
     if (bank >= 0x80 && bank < 0x88) { m->cdram[a - 0x80 * 0x2000] = v; return; }
+    if (bank == 0xF7 && m->cdu.bram_on) { if (off < 0x800) m->cdu.bram[off] = v; return; }
     if (bank >= 0xF8 && bank < 0xFC) {
         if (m->watch && off == (m->watch & 0x1FFF))
             fprintf(m->log, "WATCH f%ld l%d %04X=%02X (was %02X) pc=%02X:%04X\n", m->frame, m->line, 0x2000 | off, v, m->ram[off], m->cpu.mpr[m->cpu.pc >> 13], m->cpu.pc);
@@ -199,6 +204,7 @@ void pce_write(void *ctx, uint32_t a, uint8_t v) {
             return;
         case 0x1800:
             if (m->verbose > 1) fprintf(m->log, "CD wr %04X=%02X\n", off, v);
+            if (m->lle && (off & 0xFF) < 16) { cdu_write(m, off & 15, v); return; }
             if ((off & 0xFF) < 16) m->cd_regs[off & 15] = v;
             return;
         }
@@ -486,6 +492,7 @@ static void frame_begin(pce_t *m) {
 
 static void line_pre(pce_t *m) {
     vdc_t *v = &m->vdc;
+    if (m->lle) cdu_poll(m);
     if (m->line == v->disp_start) { v->line_ctr = 64; v->bg_y = v->reg[8]; }
     /* raster compare: the counter keeps running through the blanking lines, so RCR can match below the picture */
     if ((v->reg[6] & 0x3FF) == v->line_ctr && (v->reg[5] & 0x04)) { v->status |= 0x04; vdc_irq_update(m); }
@@ -668,7 +675,7 @@ int pce_init(pce_t *m, const char *disc_iso, const char *bios_rom) {
         size_t skip = (r & 0x3FF) == 512 ? 512 : 0;   /* copier header */
         memset(m->rom, 0xFF, sizeof m->rom);
         memcpy(m->rom, buf + skip, r - skip > sizeof m->rom ? sizeof m->rom : r - skip);
-        m->real_bios = 1;
+        m->real_bios = 1; m->lle = getenv("PCE_LLE") != NULL;
         bios_real_install(m);
     } else {
         bios_hle_install(m);

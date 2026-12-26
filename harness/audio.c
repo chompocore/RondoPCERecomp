@@ -145,6 +145,7 @@ void audio_render(audio_t *a, int16_t *out, int n) {
                 if (a->cd_vol <= 0) { a->cd_vol = 0; a->cd_fade = 0; }
             }
         }
+        if (a->ad_fade != 0) { a->ad_vol += a->ad_fade; if (a->ad_vol <= 0) { a->ad_vol = 0; a->ad_fade = 0; } }
         L *= a->g_master; R *= a->g_master;
         int il = (int)(L * 32767), ir = (int)(R * 32767);
         out[s * 2] = il > 32767 ? 32767 : il < -32768 ? -32768 : il;
